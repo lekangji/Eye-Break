@@ -67,6 +67,9 @@ UI_REFRESH_MS = 100
 WATCHDOG_INTERVAL_MS = 5000
 TRAY_MESSAGE_DURATION_MS = 10000
 REMIND_LATER_RESULT = 2
+UNLIMITED_DEFERRALS = -1
+DEFAULT_MAX_DEFERRALS = 2
+MAX_DEFERRAL_LIMIT = 10
 
 
 def sound_file_path(value):
@@ -86,6 +89,7 @@ PBT_APMRESUMEAUTOMATIC = 0x12
 
 APP_STYLE = """
 QWidget { font-family: 'Segoe UI'; font-size: 13px; color: #172033; }
+QDialog#fullscreenReminder { background: #1c1e54; }
 QFrame#surface { background: #ffffff; border: 1px solid #dbe3ef; border-radius: 12px; }
 QLabel { background: transparent; }
 QLabel#appName { font-size: 13px; font-weight: 700; color: #26354d; }
@@ -131,8 +135,8 @@ def set_enabled_if_changed(widget, enabled):
         widget.setEnabled(enabled)
 
 
-def surface_layout(window, margins, spacing):
-    window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+def surface_layout(window, margins, spacing, translucent=True):
+    window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, translucent)
     window.setStyleSheet(APP_STYLE)
     outer = QVBoxLayout(window)
     outer.setContentsMargins(4, 4, 4, 4)
@@ -166,12 +170,14 @@ def stop_button_animations(window):
             control.animation.stop()
 
 
-def show_activated(window, center=False, restore=False):
+def show_activated(window, center=False, restore=False, fullscreen=False):
     if center:
         screen = QApplication.primaryScreen()
         if screen is not None:
             window.move(screen.availableGeometry().center() - window.rect().center())
-    if restore:
+    if fullscreen:
+        window.showFullScreen()
+    elif restore:
         window.showNormal()
     else:
         window.show()
@@ -264,14 +270,14 @@ class ContrastCheckBox(QCheckBox):
 
 
 class TitleBar(QWidget):
-    def __init__(self, owner, close_action, minimize_action=None, close_tooltip="Close"):
+    def __init__(self, owner, close_action, minimize_action=None, close_tooltip="Close", *, title="EyeBreak"):
         super().__init__(owner)
         self.owner = owner
         self.drag_offset = None
         row = QHBoxLayout(self)
         row.setContentsMargins(2, 0, 0, 0)
         row.setSpacing(4)
-        name = QLabel("EyeBreak")
+        name = QLabel(title)
         name.setObjectName("appName")
         name.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         row.addWidget(name)
@@ -282,11 +288,12 @@ class TitleBar(QWidget):
             minimize.setToolTip("Hide to tray")
             minimize.clicked.connect(minimize_action)
             row.addWidget(minimize)
-        close = AnimatedButton("×", "close")
-        close.setFixedSize(32, 28)
-        close.setToolTip(close_tooltip)
-        close.clicked.connect(close_action)
-        row.addWidget(close)
+        if close_action is not None:
+            close = AnimatedButton("×", "close")
+            close.setFixedSize(32, 28)
+            close.setToolTip(close_tooltip)
+            close.clicked.connect(close_action)
+            row.addWidget(close)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -308,19 +315,28 @@ class ReminderDialog(QDialog):
         super().__init__(
             parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.setWindowTitle("EyeBreak")
+        self.setWindowTitle("Take an eye break")
         self.resize(390, 245)
         self.total_seconds = seconds
         self.deadline = time.monotonic() + seconds
         self.last_tick = time.monotonic()
         self.paused_remaining = None
+        deferrals_left = None
+        if parent.max_deferrals != UNLIMITED_DEFERRALS:
+            deferrals_left = max(0, parent.max_deferrals - parent.consecutive_deferrals)
+        self.can_defer = deferrals_left != 0
 
-        layout = surface_layout(self, (20, 12, 20, 18), 7)
-        layout.addWidget(TitleBar(self, self.reject, close_tooltip="Skip this break"))
-
-        title = QLabel("Take an eye break")
-        title.setObjectName("alertTitle")
-        layout.addWidget(title)
+        if parent.fullscreen_reminders:
+            self.setObjectName("fullscreenReminder")
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        layout = surface_layout(self, (20, 12, 20, 18), 7, translucent=not parent.fullscreen_reminders)
+        if parent.fullscreen_reminders:
+            surface = layout.parentWidget()
+            surface.setFixedWidth(390)
+            self.layout().setAlignment(surface, Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(TitleBar(
+            self, self.snooze if self.can_defer else None, close_tooltip="Snooze this break", title=self.windowTitle()
+        ))
         message = QLabel(f"Look at something 20 feet away for {seconds} seconds.")
         message.setObjectName("status")
         message.setWordWrap(True)
@@ -334,16 +350,31 @@ class ReminderDialog(QDialog):
         self.progress = progress_bar("Break progress")
         layout.addWidget(self.progress)
 
-        actions = QHBoxLayout()
-        actions.addWidget(button("Skip this break", self.reject))
-        delay = parent.remind_early_interval
-        delay_text = f"{delay // 60} min" if delay % 60 == 0 else f"{delay} sec"
-        actions.addWidget(button(f"Remind me in {delay_text}", lambda: self.done(REMIND_LATER_RESULT), "primary"))
-        layout.addLayout(actions)
+        if deferrals_left is not None:
+            if deferrals_left == 0:
+                status = "Wait for the countdown to finish."
+            elif deferrals_left == 1:
+                status = "1 skip or snooze left."
+            else:
+                status = f"{deferrals_left} skips or snoozes left."
+            hint = QLabel(status)
+            hint.setObjectName("status")
+            layout.addWidget(hint)
+
+        if self.can_defer:
+            actions = QHBoxLayout()
+            actions.addWidget(button("Skip this break", self.reject))
+            delay = parent.remind_early_interval
+            delay_text = f"{delay // 60} min" if delay % 60 == 0 else f"{delay} sec"
+            actions.addWidget(button(f"Remind me in {delay_text}", self.snooze, "primary"))
+            layout.addLayout(actions)
 
         self.ui_timer = make_timer(self, self.on_ui_tick)
         self.expiry_timer = make_timer(self, self.on_expired, math.ceil(seconds * MILLISECONDS_PER_SECOND), True)
         self.watchdog_timer = make_timer(self, self.adjust_for_elapsed_gap, WATCHDOG_INTERVAL_MS)
+
+    def snooze(self):
+        self.done(REMIND_LATER_RESULT)
 
     def calculate_remaining_time(self):
         if self.paused_remaining is not None:
@@ -410,6 +441,8 @@ class ReminderDialog(QDialog):
                 self.update_ui()
 
     def done(self, result):
+        if not self.can_defer and result != QDialog.DialogCode.Accepted:
+            return
         self.ui_timer.stop()
         self.expiry_timer.stop()
         self.watchdog_timer.stop()
@@ -475,7 +508,7 @@ class SettingsDialog(QDialog):
         super().__init__(owner, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.owner = owner
         self.setWindowTitle("EyeBreak Settings")
-        self.resize(440, 440)
+        self.resize(440, 500)
         layout = surface_layout(self, (20, 12, 20, 18), 10)
         layout.addWidget(TitleBar(self, self.reject, close_tooltip="Close settings"))
 
@@ -519,8 +552,14 @@ class SettingsDialog(QDialog):
         form.addRow("Break length", self.interval_field(self.break_seconds, "break length"))
         self.remind_minutes = self.interval_control(1, 180, math.ceil(owner.remind_early_interval / 60), " min")
         form.addRow("Remind me later", self.interval_field(self.remind_minutes, "remind me later"))
+        self.max_deferrals = self.interval_control(UNLIMITED_DEFERRALS, MAX_DEFERRAL_LIMIT, owner.max_deferrals, "")
+        self.max_deferrals.setSpecialValueText("Unlimited")
+        self.max_deferrals.setToolTip("Skips and snoozes share this limit. It resets when you finish a break.")
+        form.addRow("Skips and snoozes allowed", self.interval_field(self.max_deferrals, "skips and snoozes allowed"))
         layout.addLayout(form)
 
+        self.fullscreen_reminders = self.checkbox("Full-screen break reminders", owner.fullscreen_reminders)
+        layout.addWidget(self.fullscreen_reminders)
         self.start_hidden = self.checkbox("Start hidden in the tray", owner.start_hidden, owner.tray is not None)
         layout.addWidget(self.start_hidden)
         self.reduce_motion = self.checkbox("Reduce animations", owner.reduce_motion)
@@ -580,6 +619,7 @@ class EyeBreakReminder(QWidget):
         self.deadline = time.monotonic() + self.work_interval
         self.seconds_left = self.work_interval
         self.cycle_length = self.work_interval
+        self.consecutive_deferrals = 0
         self.manual_paused = False
         self.system_holds = set()
         self.dialog = None
@@ -635,10 +675,14 @@ class EyeBreakReminder(QWidget):
         self.work_interval = integer("Intervals", "WORK_INTERVAL", MIN_WORK_INTERVAL, MIN_WORK_INTERVAL, 180 * 60)
         self.break_interval = integer("Intervals", "BREAK_INTERVAL", 20, 20, 120)
         self.remind_early_interval = integer("Intervals", "REMIND_EARLY_INTERVAL", 300, 1, 180 * 60)
+        self.max_deferrals = integer(
+            "Intervals", "MAX_DEFERRALS", DEFAULT_MAX_DEFERRALS, UNLIMITED_DEFERRALS, MAX_DEFERRAL_LIMIT
+        )
         self.volume = integer("Sound", "VOLUME", 70, 0, 100)
         self.sound_path = sound_file_path(string("Sound", "SOUND_FILE_PATH", "sounds/default_notification.mp3"))
         self.sound_enabled = boolean("Sound", "ENABLED", True)
         self.tray_notifications = boolean("Notifications", "TRAY", False)
+        self.fullscreen_reminders = boolean("Window", "FULLSCREEN_REMINDERS", False)
         self.start_hidden = boolean("Window", "START_HIDDEN", False)
         self.reduce_motion = boolean("Window", "REDUCE_MOTION", False)
 
@@ -676,10 +720,12 @@ class EyeBreakReminder(QWidget):
         config.set("Intervals", "WORK_INTERVAL", str(dialog.work_minutes.value() * 60))
         config.set("Intervals", "BREAK_INTERVAL", str(dialog.break_seconds.value()))
         config.set("Intervals", "REMIND_EARLY_INTERVAL", str(dialog.remind_minutes.value() * 60))
+        config.set("Intervals", "MAX_DEFERRALS", str(dialog.max_deferrals.value()))
         config.set("Sound", "SOUND_FILE_PATH", sound_in_config)
         config.set("Sound", "ENABLED", str(dialog.sound_enabled.isChecked()).lower())
         config.set("Sound", "VOLUME", str(dialog.volume.value()))
         config.set("Notifications", "TRAY", str(dialog.tray_notifications.isChecked()).lower())
+        config.set("Window", "FULLSCREEN_REMINDERS", str(dialog.fullscreen_reminders.isChecked()).lower())
         config.set("Window", "START_HIDDEN", str(dialog.start_hidden.isChecked()).lower())
         config.set("Window", "REDUCE_MOTION", str(dialog.reduce_motion.isChecked()).lower())
 
@@ -861,6 +907,8 @@ class EyeBreakReminder(QWidget):
         self.work_interval = dialog.work_minutes.value() * 60
         self.break_interval = dialog.break_seconds.value()
         self.remind_early_interval = dialog.remind_minutes.value() * 60
+        self.max_deferrals = dialog.max_deferrals.value()
+        self.fullscreen_reminders = dialog.fullscreen_reminders.isChecked()
         self.start_hidden = dialog.start_hidden.isChecked() and self.tray is not None
         self.reduce_motion = dialog.reduce_motion.isChecked()
         AnimatedButton.reduce_motion = self.reduce_motion
@@ -1039,7 +1087,7 @@ class EyeBreakReminder(QWidget):
         )
         self.dialog.finished.connect(self.reminder_finished)
         self.refresh_visible_surfaces()
-        show_activated(self.dialog, center=True)
+        show_activated(self.dialog, center=not self.fullscreen_reminders, fullscreen=self.fullscreen_reminders)
         if self.system_holds:
             self.dialog.pause_for_system()
         if self.sound_enabled:
@@ -1055,6 +1103,10 @@ class EyeBreakReminder(QWidget):
     def reminder_finished(self, result):
         self.dialog.deleteLater()
         self.dialog = None
+        if result == QDialog.DialogCode.Accepted:
+            self.consecutive_deferrals = 0
+        else:
+            self.consecutive_deferrals += 1
         self.schedule(self.remind_early_interval if result == REMIND_LATER_RESULT else self.work_interval)
 
 
